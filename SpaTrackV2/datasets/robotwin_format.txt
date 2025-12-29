@@ -1,0 +1,101 @@
+RoboTwinTracks 数据导出说明（generate_track_robotwin.py）
+
+概览
+- 脚本会把跟踪与点云数据导出到顶层目录：`/mnt/bn/robot-sim-hl-4d/users/longyushi/RoboTwinTracks`
+- 每个任务、配置、episode、相机视角均有一套独立的数据输出，包含：相机参数、像素轨迹、RGB/Depth 序列、点云快照、轨迹可视化视频。
+
+目录结构
+- 根路径：`/mnt/bn/robot-sim-hl-4d/users/longyushi/RoboTwinTracks/{task_name}/{task_config}/episode{episode}/{camera_type}/`
+- 子文件/文件夹：
+  - `camera_params.npz`：每帧相机内外参
+  - `tracks.npz`：每帧采样点的像素轨迹与可见性
+  - `rgb/`：按帧保存的彩色图像 `000000.png` …
+  - `depth/`：按帧保存的深度图（毫米） `000000.png` …
+  - `scene_pointclouds/`：每 20 帧保存一份彩色场景点云 `scene_000000.ply` …
+  - `vertices_pointclouds/`：每 20 帧保存一份采样顶点点云（按可见性着色）`vertices_000000.ply` …
+  - `tracks_vis.mp4`：轨迹可视化视频（H.264）
+
+数据与存储格式（形状/类型/单位）
+1) `camera_params.npz`
+   - `camera_ixts`：`float32`，形状 `(F, 3, 3)`，逐帧的相机内参矩阵 `K`
+     - 单位：像素；`fx, fy` 为焦距；`cx, cy` 为主点。
+   - `camera_exts`：`float32`，形状 `(F, 4, 4)`，逐帧的外参（世界到相机） `w2c` 齐次矩阵。
+
+2) `tracks.npz`
+   - `tracks`：`float32`，形状 `(F, N, 4)`，每个采样点的逐帧像素轨迹与可见性：
+     - 第 1 列 `u`：像素横坐标（浮点，单位：像素）
+     - 第 2 列 `v`：像素纵坐标（浮点，单位：像素）
+     - 第 3 列 `d`：相机坐标系下深度 `z`（单位：米）
+     - 第 4 列 `vis`：可见性（0/1 浮点，根据与深度图的遮挡判定）
+   - 约定：越界/背面等无效投影会写入 `u=v=d=0` 且 `vis=0`。
+
+3) `rgb/*.png`
+   - 每帧彩色图像，PNG；形状 `(H, W, 3)`；类型 `uint8`；通道顺序：标准 `RGB`（非 BGR）。
+
+4) `depth/*.png`
+   - 每帧深度图，PNG；形状 `(H, W)`；类型 `uint16`；单位：毫米（mm）。
+   - 深度未定义处为 `0`。
+
+5) `scene_pointclouds/*.ply`
+   - 使用有效深度反投影得到的彩色场景点云（Open3D 写入）。
+   - 坐标：`float64`，世界坐标系，单位：米；颜色：每点 `RGB`，范围 `[0,1]`。
+
+6) `vertices_pointclouds/*.ply`
+   - 采样的物体/机器人顶点在世界坐标下的点云（按可见性着色）。
+   - 坐标：`float64`，单位：米；颜色规则：可见为黄色 `(1,1,0)`，不可见为绿色 `(0,1,0)`。
+
+7) `tracks_vis.mp4`
+   - 可视化视频，分辨率 `(W, H)`；`fps=20`；编码 `H.264`。
+   - 点颜色按索引分配（HSV→BGR 映射）；可见点画实心圆，不可见点画空心圆；近 `16` 帧轨迹连线。
+
+点集合 N 的来源与过滤
+- 动态物体顶点采样：对每个网格每帧选取 `k=min(50, V)` 个顶点（`V` 为该网格顶点数）。
+- 机器人顶点：从 `mesh_vertices_episode{episode}.npz` 的 `frames` 读取并拼接（形状约为 `(F, N_robot, 3)`）。
+- 静态场景点：在首帧分割图中对最大颜色区域采样约 `100` 个像素，反投影到世界坐标，并在所有帧中复用。
+- 过滤：按帧可见性均值（`vis_ratio`）< 10% 的点会被剔除，最终 `N` 为保留点数之和。
+
+坐标与单位约定
+- 像素坐标：`u` 向右、`v` 向下；投影到像素时使用 `floor` 与深度图索引对齐。
+- 深度图：PNG 值单位为毫米（mm），投影/可见性判定时转换为米（m）。
+- 相机坐标系：使用相机坐标的 `z` 作为深度；结合逐帧 `w2c` 完成世界到相机的变换。
+- 世界坐标系：点云与顶点保存使用世界坐标（单位：米）。
+
+可见性判定与投影细节
+- 投影：将 3D 点变换到相机系后用 `K` 得到像素坐标 `(u,v)`；内部会进行边界与前向性（`z>0`）检查。
+- 深度取样：使用 `floor(u), floor(v)` 索引；越界部分会 clamp 到图像边界，但仅在有效掩码处读取深度。
+- 可见性 `vis`：
+  - 若 `|d - depth_at_uv_m| <= eps`（`eps=1e-3`），或点更靠近相机（`d <= depth_at_uv_m + margin`，`margin=1e-2`），视为可见。
+  - 越界/背面（`z<=0`）点为不可见（`vis=0`）。
+
+示例加载（Python）
+```python
+import numpy as np, cv2
+
+base = "/mnt/bn/robot-sim-hl-4d/users/longyushi/RoboTwinTracks/{task_name}/{task_config}/episode{episode}/{camera_type}"
+
+# 相机参数
+cam = np.load(f"{base}/camera_params.npz")
+K = cam["camera_ixts"]   # (F, 3, 3) float32
+E = cam["camera_exts"]   # (F, 4, 4) float32
+
+# 轨迹
+tracks = np.load(f"{base}/tracks.npz")["tracks"]  # (F, N, 4) float32 --> (u, v, d, vis)
+
+# 图像与深度
+rgb0 = cv2.imread(f"{base}/rgb/000000.png", cv2.IMREAD_COLOR)        # RGB
+depth0 = cv2.imread(f"{base}/depth/000000.png", cv2.IMREAD_UNCHANGED) # uint16(mm)
+
+# 可见性掩码（示例）
+vis = tracks[:, :, 3] >= 0.5  # (F, N)
+```
+
+可配置项与运行差异
+- 相机视角：默认仅导出 `head_camera`；如扩展 `camera_types`，每个相机都会生成相同结构的输出。
+- 点云保存频率：每隔 `20` 帧保存一次（可在代码中调整）。
+- 集合规模：`N` 随任务与场景而变，取决于物体数量、网格顶点数、静态采样点数与机器人顶点数，以及 10% 可见性过滤。
+
+注意事项
+- 使用 `tracks` 时建议以 `vis` 过滤而非仅靠 `u,v` 坐标；无效点会记录为 `u=v=d=0, vis=0`。
+- `depth/*.png` 的毫米值可能存在 `0` 或饱和，使用时需做掩码处理。
+- 点云文件为 PLY（Open3D 写入），可用 Open3D/Meshlab 等工具直接加载。
+
